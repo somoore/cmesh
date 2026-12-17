@@ -1514,7 +1514,7 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	event := audit.Event{Type: "task.cancelled", TaskID: taskID, Source: "mesh_rpc", ErrorCode: string(task.ErrorCancelled)}
-	rec, err := s.Store.UpdateTaskState(r.Context(), taskID, store.StateUpdate{State: task.StateCancelled, TerminalErrorCode: task.ErrorCancelled, AppendEvent: s.appendEvent(event)})
+	rec, err := s.updateTaskStateWithEvent(r.Context(), taskID, store.StateUpdate{State: task.StateCancelled, TerminalErrorCode: task.ErrorCancelled}, event)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, task.ErrorCancelled, err.Error())
 		return
@@ -2431,36 +2431,35 @@ func (s *Server) cancelTaskFromWorker(ctx context.Context, rec task.Record, resu
 	result.Status = string(task.StateCancelled)
 	ref := result.TranscriptRef
 	event := audit.Event{Type: "task.cancelled", TaskID: rec.ID, OriginSession: rec.OriginSessionID, Chain: rec.DelegationChain, Runner: rec.Runner, Profile: rec.ProfileEffective, Source: "worker", ErrorCode: string(task.ErrorCancelled), ErrorDetail: detail}
-	if _, err := s.Store.UpdateTaskState(ctx, rec.ID, store.StateUpdate{State: task.StateCancelled, TerminalErrorCode: task.ErrorCancelled, Result: resultAsTask(result), ResultRef: ref, AppendEvent: s.appendEvent(event)}); err == nil {
+	if _, err := s.updateTaskStateWithEvent(ctx, rec.ID, store.StateUpdate{State: task.StateCancelled, TerminalErrorCode: task.ErrorCancelled, Result: resultAsTask(result), ResultRef: ref}, event); err == nil {
 		_ = removeTaskSecrets(s.Config.Node.DataDir, rec.ID)
 	}
 }
 
-// finishTask moves a task to a terminal state and commits its final event in the
-// same transaction: a poller treats a terminal task as having nothing further to
-// record, so the state must never be visible before the event. The outcome is
-// still recorded when the state write fails.
+// finishTask moves a task to a terminal state and records the outcome even when
+// the state write fails.
 func (s *Server) finishTask(ctx context.Context, taskID string, update store.StateUpdate, event audit.Event) {
-	appended := false
-	update.AppendEvent = func() (audit.Event, error) {
-		written, err := s.Audit.Append(event)
-		if err == nil {
-			event, appended = written, true
-		}
-		return written, err
+	if _, err := s.updateTaskStateWithEvent(ctx, taskID, update, event); err != nil {
+		s.record(ctx, event)
 	}
-	if _, err := s.Store.UpdateTaskState(ctx, taskID, update); err == nil {
-		return
-	}
-	if appended {
-		_ = s.Store.RecordAuditEvent(ctx, event)
-		return
-	}
-	s.record(ctx, event)
 }
 
-func (s *Server) appendEvent(event audit.Event) func() (audit.Event, error) {
-	return func() (audit.Event, error) { return s.Audit.Append(event) }
+// updateTaskStateWithEvent commits a state change and its event in one
+// transaction: a poller treats a terminal task as having nothing further to
+// record, so the state must never be visible before the event. The audit log is
+// appended only after the commit, so it never claims a change that rolled back.
+func (s *Server) updateTaskStateWithEvent(ctx context.Context, taskID string, update store.StateUpdate, event audit.Event) (task.Record, error) {
+	event, err := s.Audit.Prepare(event)
+	if err != nil {
+		return task.Record{}, err
+	}
+	update.Event = &event
+	rec, err := s.Store.UpdateTaskState(ctx, taskID, update)
+	if err != nil {
+		return task.Record{}, err
+	}
+	_, _ = s.Audit.Append(event)
+	return rec, nil
 }
 
 func (s *Server) record(ctx context.Context, event audit.Event) {

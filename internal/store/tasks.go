@@ -23,12 +23,9 @@ type StateUpdate struct {
 	ResultRef         string
 	Result            *task.ResultEnvelope
 	At                time.Time
-	// AppendEvent, when set, supplies the audit event describing this change. It
-	// runs only once the transition is known to be valid, and its event commits
-	// with the new state, so a reader that sees the state also sees the event.
-	// It runs inside the transaction and must not call back into the store. An
-	// error from it skips the event but not the state change.
-	AppendEvent func() (audit.Event, error)
+	// Event, when set, is the audit event describing this change. It commits in
+	// the same transaction, so a reader that sees the state also sees the event.
+	Event *audit.Event
 }
 
 func (s *Store) BeginDispatch(ctx context.Context, rec task.Record, rawRequestBody []byte, retention time.Duration) (DispatchOutcome, error) {
@@ -172,11 +169,9 @@ func (s *Store) UpdateTaskState(ctx context.Context, taskID string, update State
 	if err != nil {
 		return task.Record{}, err
 	}
-	if update.AppendEvent != nil {
-		if event, err := update.AppendEvent(); err == nil {
-			if err := recordAuditEventTx(ctx, tx, event); err != nil {
-				return task.Record{}, err
-			}
+	if update.Event != nil {
+		if err := recordAuditEventTx(ctx, tx, *update.Event); err != nil {
+			return task.Record{}, err
 		}
 	}
 	if err := tx.Commit(); err != nil {

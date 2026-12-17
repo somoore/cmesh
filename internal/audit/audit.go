@@ -40,9 +40,9 @@ func NewWriter(path, nodeID string) *Writer {
 	return &Writer{path: path, nodeID: nodeID}
 }
 
-func (w *Writer) Append(event Event) (Event, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+// Prepare fills in the identifying fields Append would otherwise assign, so an
+// event can be stored elsewhere before it is appended to the log.
+func (w *Writer) Prepare(event Event) (Event, error) {
 	if event.EventID == "" {
 		id, err := NewEventID()
 		if err != nil {
@@ -55,6 +55,16 @@ func (w *Writer) Append(event Event) (Event, error) {
 	}
 	if event.NodeID == "" {
 		event.NodeID = w.nodeID
+	}
+	return event, nil
+}
+
+func (w *Writer) Append(event Event) (Event, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	event, err := w.Prepare(event)
+	if err != nil {
+		return Event{}, err
 	}
 	// The audit log records peer identities, prompts hashes, profiles, and policy
 	// decisions, so its directory is owner-only like the store's — the log file
