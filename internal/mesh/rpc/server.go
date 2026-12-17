@@ -997,16 +997,14 @@ func (s *Server) runTask(ctx context.Context, rec task.Record, req schema.Create
 		}
 		result.Status = string(task.StateFailed)
 		ref := result.TranscriptRef
-		_, _ = s.Store.UpdateTaskState(context.Background(), rec.ID, store.StateUpdate{State: task.StateFailed, TerminalErrorCode: code, Result: resultAsTask(result), ResultRef: ref})
+		s.finishTask(context.Background(), rec.ID, store.StateUpdate{State: task.StateFailed, TerminalErrorCode: code, Result: resultAsTask(result), ResultRef: ref}, audit.Event{Type: "task.failed", TaskID: rec.ID, OriginSession: rec.OriginSessionID, Chain: rec.DelegationChain, Runner: rec.Runner, Profile: rec.ProfileEffective, Source: "worker", ErrorCode: string(code), ErrorDetail: err.Error()})
 		_ = removeTaskSecrets(s.Config.Node.DataDir, rec.ID)
-		s.record(context.Background(), audit.Event{Type: "task.failed", TaskID: rec.ID, OriginSession: rec.OriginSessionID, Chain: rec.DelegationChain, Runner: rec.Runner, Profile: rec.ProfileEffective, Source: "worker", ErrorCode: string(code), ErrorDetail: err.Error()})
 		return
 	}
 	result.Status = string(task.StateDone)
 	ref := result.TranscriptRef
-	_, _ = s.Store.UpdateTaskState(context.Background(), rec.ID, store.StateUpdate{State: task.StateDone, Result: resultAsTask(result), ResultRef: ref})
+	s.finishTask(context.Background(), rec.ID, store.StateUpdate{State: task.StateDone, Result: resultAsTask(result), ResultRef: ref}, audit.Event{Type: "task.completed", TaskID: rec.ID, OriginSession: rec.OriginSessionID, Chain: rec.DelegationChain, Runner: rec.Runner, Profile: rec.ProfileEffective, Source: "worker"})
 	_ = removeTaskSecrets(s.Config.Node.DataDir, rec.ID)
-	s.record(context.Background(), audit.Event{Type: "task.completed", TaskID: rec.ID, OriginSession: rec.OriginSessionID, Chain: rec.DelegationChain, Runner: rec.Runner, Profile: rec.ProfileEffective, Source: "worker"})
 }
 
 func shouldSelfSelectCWD(cfg *config.Config, req schema.CreateTaskRequest) bool {
@@ -1515,7 +1513,8 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authorizeTaskAccess(w, r, identity, taskID); !ok {
 		return
 	}
-	rec, err := s.Store.UpdateTaskState(r.Context(), taskID, store.StateUpdate{State: task.StateCancelled, TerminalErrorCode: task.ErrorCancelled})
+	event := audit.Event{Type: "task.cancelled", TaskID: taskID, Source: "mesh_rpc", ErrorCode: string(task.ErrorCancelled)}
+	rec, err := s.updateTaskStateWithEvent(r.Context(), taskID, store.StateUpdate{State: task.StateCancelled, TerminalErrorCode: task.ErrorCancelled}, event)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, task.ErrorCancelled, err.Error())
 		return
@@ -1524,7 +1523,6 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}
 	_ = removeTaskSecrets(s.Config.Node.DataDir, taskID)
-	s.record(r.Context(), audit.Event{Type: "task.cancelled", TaskID: taskID, Source: "mesh_rpc", ErrorCode: string(task.ErrorCancelled)})
 	writeJSON(w, http.StatusOK, schema.CancelTaskResponse{TaskID: taskID, State: rec.State})
 }
 
@@ -2425,18 +2423,43 @@ func (s *Server) failTask(ctx context.Context, rec task.Record, code task.ErrorC
 	if code == "" {
 		code = task.ErrorWorkerFailed
 	}
-	_, _ = s.Store.UpdateTaskState(ctx, rec.ID, store.StateUpdate{State: task.StateFailed, TerminalErrorCode: code})
+	s.finishTask(ctx, rec.ID, store.StateUpdate{State: task.StateFailed, TerminalErrorCode: code}, audit.Event{Type: "task.failed", TaskID: rec.ID, OriginSession: rec.OriginSessionID, Chain: rec.DelegationChain, Runner: rec.Runner, Profile: rec.ProfileEffective, Source: "worker", ErrorCode: string(code), ErrorDetail: detail})
 	_ = removeTaskSecrets(s.Config.Node.DataDir, rec.ID)
-	s.record(ctx, audit.Event{Type: "task.failed", TaskID: rec.ID, OriginSession: rec.OriginSessionID, Chain: rec.DelegationChain, Runner: rec.Runner, Profile: rec.ProfileEffective, Source: "worker", ErrorCode: string(code), ErrorDetail: detail})
 }
 
 func (s *Server) cancelTaskFromWorker(ctx context.Context, rec task.Record, result runner.Result, detail string) {
 	result.Status = string(task.StateCancelled)
 	ref := result.TranscriptRef
-	if _, err := s.Store.UpdateTaskState(ctx, rec.ID, store.StateUpdate{State: task.StateCancelled, TerminalErrorCode: task.ErrorCancelled, Result: resultAsTask(result), ResultRef: ref}); err == nil {
+	event := audit.Event{Type: "task.cancelled", TaskID: rec.ID, OriginSession: rec.OriginSessionID, Chain: rec.DelegationChain, Runner: rec.Runner, Profile: rec.ProfileEffective, Source: "worker", ErrorCode: string(task.ErrorCancelled), ErrorDetail: detail}
+	if _, err := s.updateTaskStateWithEvent(ctx, rec.ID, store.StateUpdate{State: task.StateCancelled, TerminalErrorCode: task.ErrorCancelled, Result: resultAsTask(result), ResultRef: ref}, event); err == nil {
 		_ = removeTaskSecrets(s.Config.Node.DataDir, rec.ID)
-		s.record(ctx, audit.Event{Type: "task.cancelled", TaskID: rec.ID, OriginSession: rec.OriginSessionID, Chain: rec.DelegationChain, Runner: rec.Runner, Profile: rec.ProfileEffective, Source: "worker", ErrorCode: string(task.ErrorCancelled), ErrorDetail: detail})
 	}
+}
+
+// finishTask moves a task to a terminal state and records the outcome even when
+// the state write fails.
+func (s *Server) finishTask(ctx context.Context, taskID string, update store.StateUpdate, event audit.Event) {
+	if _, err := s.updateTaskStateWithEvent(ctx, taskID, update, event); err != nil {
+		s.record(ctx, event)
+	}
+}
+
+// updateTaskStateWithEvent commits a state change and its event in one
+// transaction: a poller treats a terminal task as having nothing further to
+// record, so the state must never be visible before the event. The audit log is
+// appended only after the commit, so it never claims a change that rolled back.
+func (s *Server) updateTaskStateWithEvent(ctx context.Context, taskID string, update store.StateUpdate, event audit.Event) (task.Record, error) {
+	event, err := s.Audit.Prepare(event)
+	if err != nil {
+		return task.Record{}, err
+	}
+	update.Event = &event
+	rec, err := s.Store.UpdateTaskState(ctx, taskID, update)
+	if err != nil {
+		return task.Record{}, err
+	}
+	_, _ = s.Audit.Append(event)
+	return rec, nil
 }
 
 func (s *Server) record(ctx context.Context, event audit.Event) {

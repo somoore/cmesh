@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"cmesh/internal/audit"
 	"cmesh/internal/task"
 )
 
@@ -22,6 +23,9 @@ type StateUpdate struct {
 	ResultRef         string
 	Result            *task.ResultEnvelope
 	At                time.Time
+	// Event, when set, is the audit event describing this change. It commits in
+	// the same transaction, so a reader that sees the state also sees the event.
+	Event *audit.Event
 }
 
 func (s *Store) BeginDispatch(ctx context.Context, rec task.Record, rawRequestBody []byte, retention time.Duration) (DispatchOutcome, error) {
@@ -164,6 +168,11 @@ func (s *Store) UpdateTaskState(ctx context.Context, taskID string, update State
 	updated, err := getTaskTx(ctx, tx, taskID)
 	if err != nil {
 		return task.Record{}, err
+	}
+	if update.Event != nil {
+		if err := recordAuditEventTx(ctx, tx, *update.Event); err != nil {
+			return task.Record{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return task.Record{}, fmt.Errorf("commit state update: %w", err)

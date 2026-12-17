@@ -31,15 +31,25 @@ const DefaultTaskEventLimit = 100
 const MaxTaskEventLimit = 500
 
 func (s *Store) RecordAuditEvent(ctx context.Context, event audit.Event) error {
-	payload, err := json.Marshal(event)
-	if err != nil {
-		return fmt.Errorf("encode audit event: %w", err)
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin record audit event: %w", err)
 	}
 	defer rollback(tx)
+	if err := recordAuditEventTx(ctx, tx, event); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit audit event: %w", err)
+	}
+	return nil
+}
+
+func recordAuditEventTx(ctx context.Context, tx *sql.Tx, event audit.Event) error {
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("encode audit event: %w", err)
+	}
 	// Allocate the sequence inside the same transaction as the insert so two
 	// concurrent recorders cannot be handed the same cursor value.
 	var seq int64
@@ -51,9 +61,6 @@ func (s *Store) RecordAuditEvent(ctx context.Context, event audit.Event) error {
 		event.EventID, event.Type, event.TaskID, event.NodeID, formatTime(event.Timestamp), string(payload), seq,
 	); err != nil {
 		return fmt.Errorf("record audit event: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit audit event: %w", err)
 	}
 	return nil
 }
