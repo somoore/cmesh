@@ -470,3 +470,33 @@ func seedTaskForMessages(t *testing.T, s *Store, taskID string) {
 		t.Fatalf("seed task %s: %v", taskID, err)
 	}
 }
+
+// A poller stops asking for events once it sees a terminal state, so the event
+// describing a change must become visible with the state, never after it.
+func TestUpdateTaskStateCommitsEventWithState(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	rec := newRecord("tsk_stateevent")
+	if _, err := s.BeginDispatch(ctx, rec, []byte(`{}`), time.Hour); err != nil {
+		t.Fatalf("BeginDispatch: %v", err)
+	}
+	calls := 0
+	appendEvent := func() (audit.Event, error) {
+		calls++
+		return audit.Event{EventID: fmt.Sprintf("evt_%d", calls), Type: "task.failed", TaskID: rec.ID, Timestamp: time.Now().UTC()}, nil
+	}
+	if _, err := s.UpdateTaskState(ctx, rec.ID, StateUpdate{State: task.StateFailed, AppendEvent: appendEvent}); err != nil {
+		t.Fatalf("UpdateTaskState: %v", err)
+	}
+	// The second update is an invalid transition, so it must not add an event.
+	if _, err := s.UpdateTaskState(ctx, rec.ID, StateUpdate{State: task.StateDone, AppendEvent: appendEvent}); !errors.Is(err, ErrInvalidStateTransition) {
+		t.Fatalf("second UpdateTaskState error = %v, want invalid transition", err)
+	}
+	events, err := s.ListTaskEvents(ctx, rec.ID, 0, 0)
+	if err != nil {
+		t.Fatalf("ListTaskEvents: %v", err)
+	}
+	if calls != 1 || len(events) != 1 || events[0].Event.EventID != "evt_1" {
+		t.Fatalf("calls = %d, events = %+v, want exactly the first event", calls, events)
+	}
+}

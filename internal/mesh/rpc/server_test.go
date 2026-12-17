@@ -865,6 +865,41 @@ func TestTaskAccessRequiresOriginOrDirectRequester(t *testing.T) {
 	}
 }
 
+// As soon as a task reads as terminal its final event must already be there:
+// waitForTaskEvents tells pollers nothing further is coming.
+func TestTerminalStateIsNeverVisibleBeforeFinalEvent(t *testing.T) {
+	root := t.TempDir()
+	server := newTestServer(t, root, immediateRunner{})
+	for i := 0; i < 20; i++ {
+		id := "tsk_finalevent" + string(rune('a'+i))
+		body := `{"task_id":` + strconv.Quote(id) + `,"origin_node_id":"mac-studio","origin_session_id":"session-1","prompt":"hello","cwd":` + strconv.Quote(root) + `,"runner":"fake","profile":"dev","provenance":{"origin_node_id":"mac-studio","origin_session_id":"session-1"}}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/tasks", strings.NewReader(body))
+		req.RemoteAddr = "100.64.0.1:12345"
+		res := httptest.NewRecorder()
+		server.Handler().ServeHTTP(res, req)
+		if res.Code != http.StatusAccepted {
+			t.Fatalf("create status = %d, body = %s", res.Code, res.Body.String())
+		}
+		// Poll without sleeping so a gap between the two writes is observable.
+		for deadline := time.Now().Add(15 * time.Second); ; {
+			rec, err := server.Store.GetTask(context.Background(), id)
+			if err == nil && rec.State.Terminal() {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("task %s did not reach terminal state", id)
+			}
+		}
+		events, err := server.Store.ListTaskEvents(context.Background(), id, 0, 0)
+		if err != nil {
+			t.Fatalf("ListTaskEvents: %v", err)
+		}
+		if len(events) == 0 || events[len(events)-1].Event.Type != "task.completed" {
+			t.Fatalf("task %s is terminal but its last event is not task.completed: %+v", id, events)
+		}
+	}
+}
+
 func waitForTerminalTask(t *testing.T, server *Server, taskID string) {
 	t.Helper()
 	// Windows CI runners routinely need more than a second to schedule the
